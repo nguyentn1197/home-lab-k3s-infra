@@ -137,7 +137,7 @@ spec:
               # nodes. KEEP IN LOCKSTEP with imageName: pg_dump refuses to dump
               # a server of a newer major version, so the Postgres 18 upgrade
               # must bump this in the same commit.
-              image: ghcr.io/tensorchord/cloudnative-vectorchord:16.9-0.4.3
+              image: ghcr.io/tensorchord/cloudnative-vectorchord:16.15-1.1.1@sha256:f5a17fa05faf25e81304ee95e9f920d8ae077ac4a4ef0a1251e09c7197cbb236
               env:
                 - name: PGHOST
                   value: immich-db-rw.postgres-immich.svc.cluster.local
@@ -190,7 +190,10 @@ spec:
                   # Prove the archive is readable before it counts as a backup.
                   gzip -t "${partial}"
                   mv "${partial}" "${final}"
-                  echo "Wrote $(du -h "${final}" | cut -f1) to ${final}"
+                  # --apparent-size: plain du reports allocated blocks, which the
+                  # SMB share under-reports right after a write (a 24M dump once
+                  # logged as "3.3M"), making a good dump look truncated.
+                  echo "Wrote $(du -h --apparent-size "${final}" | cut -f1) to ${final}"
 
                   # Count-based retention: keep the newest KEEP dumps. Bash
                   # sorts glob results lexically, which matches chronological

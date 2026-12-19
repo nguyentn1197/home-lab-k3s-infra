@@ -43,7 +43,12 @@ metadata:
   namespace: postgres-immich
 spec:
   instances: 3
-  imageName: ghcr.io/tensorchord/cloudnative-vectorchord:16.9-0.4.3
+  # VectorChord 1.x on PG16 is the stepping stone to PG18: tensorchord only
+  # ships PG18 images with vchord >=0.5.3, so the extension is upgraded first
+  # (ALTER EXTENSION vchord/vector UPDATE + REINDEX face_index/clip_index, run
+  # by hand as postgres) and pg_upgrade later sees the same vchord on both
+  # sides. Pinned by digest; keep immich-postgres-dump.yaml's image in step.
+  imageName: ghcr.io/tensorchord/cloudnative-vectorchord:16.15-1.1.1@sha256:f5a17fa05faf25e81304ee95e9f920d8ae077ac4a4ef0a1251e09c7197cbb236
   primaryUpdateStrategy: unsupervised
   # On a rolling update, move the primary to an already-updated replica
   # (~10s write pause) instead of restarting it in place. In-place restart
