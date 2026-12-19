@@ -53,7 +53,7 @@
   #   because the certificate wouldn't include that IP.
   # --disable traefik: We'll install our own ingress controller later
   #   (Traefik built into K3s is an older version with limited config)
-  # --disable servicelb: We use kube-vip instead of K3s's built-in ServiceLB
+  # --disable servicelb: LoadBalancer Services are handled by MetalLB (kube-vip is control-plane VIP only)
   # --write-kubeconfig-mode 644: Makes kubeconfig readable (default is 600/root only)
   # --node-taint: Prevents regular workloads from being scheduled on masters.
   #   Only pods that tolerate "CriticalAddonsOnly" will run here (system pods).
