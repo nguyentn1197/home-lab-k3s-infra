@@ -43,12 +43,15 @@ metadata:
   namespace: postgres-immich
 spec:
   instances: 3
-  # VectorChord 1.x on PG16 is the stepping stone to PG18: tensorchord only
-  # ships PG18 images with vchord >=0.5.3, so the extension is upgraded first
-  # (ALTER EXTENSION vchord/vector UPDATE + REINDEX face_index/clip_index, run
-  # by hand as postgres) and pg_upgrade later sees the same vchord on both
-  # sides. Pinned by digest; keep immich-postgres-dump.yaml's image in step.
-  imageName: ghcr.io/tensorchord/cloudnative-vectorchord:16.15-1.1.1@sha256:f5a17fa05faf25e81304ee95e9f920d8ae077ac4a4ef0a1251e09c7197cbb236
+  # PG18 is required by Immich v5. Reached 2026-12-19 in two steps: vchord
+  # 0.4.3 -> 1.1.1 on PG16 first (ALTER EXTENSION vchord/vector UPDATE +
+  # REINDEX face_index/clip_index), then a CNPG offline in-place major upgrade
+  # (pg_upgrade) by changing this image. data_checksums is off on this
+  # cluster; CNPG's pg_upgrade preserved that (PG18 initdb defaults to on).
+  # Changing the major version again: pg_upgrade cannot be rolled back, so
+  # take a dump first. Pinned by digest; keep immich-postgres-dump.yaml's
+  # image in step (pg_dump refuses a newer-major server).
+  imageName: ghcr.io/tensorchord/cloudnative-vectorchord:18.6-1.1.1@sha256:c7672bc011351a587cc292a94aac7eeebb593ed2e120077bd9c9944c9467db93
   primaryUpdateStrategy: unsupervised
   # On a rolling update, move the primary to an already-updated replica
   # (~10s write pause) instead of restarting it in place. In-place restart
