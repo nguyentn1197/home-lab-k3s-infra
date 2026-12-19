@@ -1,0 +1,278 @@
+---
+# Logical (pg_dump) backup for immich-db, modelled on
+# authentik/authentik-postgres-dump.yaml (see that file for why each guard
+# below exists). Unlike authentik, immich-db has no volumeSnapshot or barman
+# backup at all, so this dump is the *only* backup of the Immich database —
+# photo/video files live separately on the NAS under the Docker host's
+# UPLOAD_LOCATION and are not covered here.
+#
+# Restoring needs a Postgres with the vchord + vector extensions available
+# (e.g. the same cloudnative-vectorchord image the cluster runs).
+#
+# Reuses the CIFS credentials Longhorn already uses for its backup target,
+# remapped to the username/password keys csi-driver-smb expects.
+# Infisical keys at path /longhorn/backup-cred-cifs.
+apiVersion: secrets.infisical.com/v1alpha1
+kind: InfisicalSecret
+metadata:
+  name: immich-db-dumps-smb
+  namespace: postgres-immich
+spec:
+  hostAPI: https://app.infisical.com/api
+  resyncInterval: 60
+  authentication:
+    universalAuth:
+      secretsScope:
+        projectSlug: home-lab-k3s
+        envSlug: prod
+        secretsPath: "/longhorn/backup-cred-cifs"
+        recursive: false
+      credentialsRef:
+        secretName: infisical-universal-auth
+        secretNamespace: infisical-operator-system
+  managedKubeSecretReferences:
+    - secretName: immich-db-dumps-smb
+      secretNamespace: postgres-immich
+      creationPolicy: Owner
+      template:
+        includeAllSecrets: false
+        data:
+          username: "{{ .LONGHORN_BACKUP_CIFS_USERNAME.Value }}"
+          password: "{{ .LONGHORN_BACKUP_CIFS_PASSWORD.Value }}"
+---
+# Static PV rather than a dynamically provisioned one: dynamic provisioning
+# names the directory pvc-<uuid>, which defeats the point of dumps you can find
+# and grab by hand from the NAS.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: immich-db-dumps-nas
+spec:
+  capacity:
+    # Ignored for SMB — the share's own free space governs. Required by the API.
+    storage: 100Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - dir_mode=0777
+    - file_mode=0777
+    - vers=3.0
+    # soft: fail I/O instead of hanging the pod forever if the NAS goes away,
+    # matching how Longhorn mounts the same server.
+    - soft
+  csi:
+    driver: smb.csi.k8s.io
+    volumeHandle: immich-db-dumps-nas
+    volumeAttributes:
+      # Prefix path, not the share root: the node mounts only this subtree, so a
+      # pod in this namespace cannot read or write the rest of nas_share —
+      # including Longhorn's backup store. The directory must already exist on
+      # the NAS; mount.cifs cannot create a prefix path and fails the mount with
+      # "No such file or directory" if it is missing.
+      source: //10.10.0.210/nas_share/PG_DUMPS/immich
+    nodeStageSecretRef:
+      name: immich-db-dumps-smb
+      namespace: postgres-immich
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: immich-db-dumps
+  namespace: postgres-immich
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: immich-db-dumps-nas
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: immich-db-dump
+  namespace: postgres-immich
+spec:
+  # 01:30 UTC (08:30 Asia/Ho_Chi_Minh), staggered off authentik-db-dump at
+  # 01:00 so the two don't contend for the same NAS share at once.
+  schedule: "30 1 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      # Bounds the Job regardless of *how* it's stuck. backoffLimit only
+      # counts pod attempts that actually exit — it does nothing for a pod
+      # wedged in ContainerCreating (e.g. the NAS mount failing to attach),
+      # which is exactly what let this Job run for 3.5 days straight,
+      # blocking every later run via concurrencyPolicy: Forbid. Once this
+      # deadline passes the Job is force-failed, which also makes it visible
+      # to the KubeJobFailed/ImmichDbDumpFailed alerts below — a Job stuck
+      # in ContainerCreating never sets kube_job_failed on its own.
+      activeDeadlineSeconds: 900
+      # Without a TTL, a failed Job lingers forever and kube-state-metrics keeps
+      # KubeJobFailed firing long after the cause is fixed — exactly what the
+      # cnpg-backup-retention jobs from May did until 2026-08-21.
+      ttlSecondsAfterFinished: 259200
+      template:
+        spec:
+          restartPolicy: Never
+          # ndots:1 makes the resolver try the service FQDN as-is instead of
+          # walking the host search list first. Without this, nodes whose search
+          # domain has a wildcard record (worker-3's local.tnndev.com) hijack
+          # immich-db-rw.postgres-immich.svc.cluster.local — 4 dots, below
+          # the default ndots:5. Same landmine as cloudflared/authentik.yaml.
+          dnsConfig:
+            options:
+              - name: ndots
+                value: "1"
+          containers:
+            - name: dump
+              # Same image as the cluster (immich-postgres.yaml imageName), so
+              # pg_dump matches the server exactly and is already cached on the
+              # nodes. KEEP IN LOCKSTEP with imageName: pg_dump refuses to dump
+              # a server of a newer major version, so the Postgres 18 upgrade
+              # must bump this in the same commit.
+              image: ghcr.io/tensorchord/cloudnative-vectorchord:16.9-0.4.3
+              env:
+                - name: PGHOST
+                  value: immich-db-rw.postgres-immich.svc.cluster.local
+                - name: PGDATABASE
+                  value: immich
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: immich-db-app
+                      key: username
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: immich-db-app
+                      key: password
+              command:
+                - /bin/bash
+                - -ceu
+                - |
+                  # The mount is already scoped to PG_DUMPS/immich on the NAS,
+                  # so this is the whole of what the pod can see.
+                  DEST=/nas
+                  KEEP=14
+
+                  # nullglob makes an unmatched "${DEST}"/pattern* expand to
+                  # nothing instead of the literal pattern string. Without it,
+                  # every *successful* run still failed the Job: the stale-
+                  # partial sweep below globs to nothing on the common case
+                  # (no crashed run left one behind), passing the literal
+                  # unmatched pattern to `ls`, which exits 2 — and that exit
+                  # code is fatal under `set -o pipefail`, killing the script
+                  # right after the backup had already been written and
+                  # verified. Found 2026-09-02: two real dumps landed on the
+                  # NAS from Job attempts Kubernetes still reported as Failed.
+                  shopt -s nullglob
+
+                  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                  final="${DEST}/immich-${stamp}.sql.gz"
+                  partial="${DEST}/.immich-${stamp}.sql.gz.partial"
+
+                  # Dump to a dotfile and rename only on success, so an aborted
+                  # run can never leave something that looks like a good backup.
+                  # PIPESTATUS is checked because the gzip exit code would
+                  # otherwise mask a pg_dump failure.
+                  set -o pipefail
+                  echo "Dumping ${PGDATABASE} from ${PGHOST} -> ${final}"
+                  pg_dump --no-owner --no-privileges --format=plain \
+                    | gzip -9 > "${partial}"
+
+                  # Prove the archive is readable before it counts as a backup.
+                  gzip -t "${partial}"
+                  mv "${partial}" "${final}"
+                  echo "Wrote $(du -h "${final}" | cut -f1) to ${final}"
+
+                  # Count-based retention: keep the newest KEEP dumps. Bash
+                  # sorts glob results lexically, which matches chronological
+                  # order here since the timestamp is fixed-width and
+                  # zero-padded — no need for `ls -t`/`sort`/`find`, none of
+                  # which the postgres image reliably has under pipefail-safe
+                  # semantics for an empty match.
+                  dumps=( "${DEST}"/immich-*.sql.gz )
+                  if [ "${#dumps[@]}" -gt "${KEEP}" ]; then
+                    for old in "${dumps[@]:0:$(( ${#dumps[@]} - KEEP ))}"; do
+                      echo "Pruning $(basename "${old}")"
+                      rm -f "${old}"
+                    done
+                  fi
+
+                  # Sweep partials left behind by earlier crashed runs.
+                  partials=( "${DEST}"/.immich-*.sql.gz.partial )
+                  for stale in "${partials[@]}"; do
+                    echo "Removing stale partial $(basename "${stale}")"
+                    rm -f "${stale}"
+                  done
+              volumeMounts:
+                - name: dumps
+                  mountPath: /nas
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1"
+                  memory: "1Gi"
+          volumes:
+            - name: dumps
+              persistentVolumeClaim:
+                claimName: immich-db-dumps
+---
+# Alerts feed the existing kube-prometheus-stack Alertmanager (routed to
+# email by default — infrastructure/controllers/kube-prometheus-stack.yaml).
+# ruleSelectorNilUsesHelmValues: false there means any PrometheusRule in any
+# namespace is picked up automatically; no extra wiring needed here.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: immich-db-dump
+  namespace: postgres-immich
+spec:
+  groups:
+    - name: immich-db-dump
+      rules:
+        # Fires quickly and by name, instead of waiting on the generic
+        # KubeJobFailed rule (also active, 15m `for`, no job-specific
+        # summary). Reachable because activeDeadlineSeconds above guarantees
+        # a stuck Job eventually reports as failed at all.
+        - alert: ImmichDbDumpFailed
+          expr: kube_job_failed{namespace="postgres-immich", job_name=~"immich-db-dump-.*"} > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: immich-db-dump Job failed
+            description: >-
+              The immich pg_dump backup Job {{ $labels.job_name }} failed.
+              Check `kubectl logs -n postgres-immich -l job-name={{ $labels.job_name }}`
+              — most likely the NAS CIFS mount or a pg_dump/gzip error.
+        # Catches everything the failed-Job alert can't: the CronJob never
+        # firing, being suspended, or every attempt exhausting backoffLimit
+        # without Kubernetes ever marking the Job itself failed. 27h gives
+        # the 01:30 daily schedule a 3h buffer over 24h before paging.
+        # `or on() vector(0)` makes "never succeeded even once" alert immediately
+        # instead of silently never firing (this metric doesn't exist for a
+        # CronJob until its first-ever successful completion). The empty label
+        # match prevents the fallback from creating a second, always-firing
+        # series when the CronJob metric exists.
+        - alert: ImmichDbDumpMissing
+          expr: >-
+            (time() - (kube_cronjob_status_last_successful_time{namespace="postgres-immich", cronjob="immich-db-dump"} or on() vector(0))) > 97200
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: immich-db-dump has not succeeded recently
+            description: >-
+              No successful immich-db-dump backup in over 27h (schedule is
+              daily at 01:30 UTC). Check the CronJob and its most recent Jobs
+              in the postgres-immich namespace.
