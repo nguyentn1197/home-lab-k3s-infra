@@ -95,6 +95,16 @@ spec:
   postgresql:
     shared_preload_libraries:
       - "vchord.so"
+    parameters:
+      # Detect vanished clients in ~2 min instead of the OS default ~2h11m.
+      # Immich's microservices worker holds pg_advisory_lock(200) on a
+      # long-lived connection; on 2026-12-19 a client-side reset that never
+      # reached Postgres left a dead backend holding that lock, and every
+      # Immich restart for 1.5h queued behind it forever. Reload-only GUCs
+      # (no restart); they apply to connections opened after the change.
+      tcp_keepalives_idle: "60"
+      tcp_keepalives_interval: "10"
+      tcp_keepalives_count: "6"
   bootstrap:
     initdb:
       database: immich
