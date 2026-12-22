@@ -10,5 +10,6 @@ resources:
   - longhorn-snapshot-class.yaml
   - cnpg-backup-retention.yaml
   - monitoring-httproute.yaml
+  - monitoring-grafana-mcp.yaml
   - monitoring-alertmanager-smtp.yaml
   - monitoring-external-scrape.yaml
